@@ -72,8 +72,10 @@ const (
 	PortGroups                 = "X_CSI_POWERMAX_PORTGROUPS"
 	Protocol                   = "X_CSI_TRANSPORT_PROTOCOL"
 	// PmaxEndPoint               = "X_CSI_POWERMAX_ENDPOINT"
-	ManagedArrays   = "X_CSI_MANAGED_ARRAYS"
-	defaultCertFile = "tls.crt"
+	ManagedArrays            = "X_CSI_MANAGED_ARRAYS"
+	ConcurrentWorkers        = "X_CSI_POWERMAX_CONCURRENT_WORKERS"
+	defaultCertFile          = "tls.crt"
+	defaultConcurrentWorkers = 25
 )
 
 type contextKey string // specific string type used for context keys
@@ -197,6 +199,12 @@ type service struct {
 	iscsiTargets              map[string][]string
 	nvmeTargets               *sync.Map
 
+	// Concurrent volume processor for improved performance
+	volumeProcessor *ConcurrentVolumeProcessor
+
+	// Performance metrics tracking
+	perfMetrics *PerformanceMetrics
+
 	// Timeout for storage pool cache
 	storagePoolCacheDuration time.Duration
 	// only used for testing, indicates if the deletion worked finished populating queue
@@ -221,15 +229,26 @@ type service struct {
 
 // New returns a new Service.
 func New() Service {
+	// Get concurrent workers from environment variable, default to 25
+	concurrentWorkers := defaultConcurrentWorkers
+	if workersStr := os.Getenv(ConcurrentWorkers); workersStr != "" {
+		if workers, err := strconv.Atoi(workersStr); err == nil && workers > 0 {
+			concurrentWorkers = workers
+		}
+	}
+
 	svc := &service{
 		loggedInArrays:     map[string]bool{},
 		iscsiTargets:       map[string][]string{},
 		loggedInNVMeArrays: map[string]bool{},
 		nvmeTargets:        new(sync.Map),
+		volumeProcessor:    NewConcurrentVolumeProcessor(concurrentWorkers),
+		perfMetrics:        NewPerformanceMetrics(),
 	}
 	svc.sgSvc = newStorageGroupService(svc)
 	svc.pmaxTimeoutSeconds = defaultPmaxTimeout
 	svc.probeStatus = new(sync.Map)
+	log.Infof("Initialized concurrent volume processor with %d workers", concurrentWorkers)
 	return svc
 }
 

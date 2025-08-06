@@ -54,17 +54,17 @@ import (
 var (
 	maximumStartupDelay         = 30
 	getMappedVolMaxRetry        = 20
-	nodePublishSleepTime        = 3 * time.Second
-	lipSleepTime                = 5 * time.Second
-	multipathSleepTime          = 5 * time.Second
-	removeDeviceSleepTime       = 5000 * time.Millisecond
+	nodePublishSleepTime        = 500 * time.Millisecond  // Reduced from 3s to 500ms
+	lipSleepTime                = 1 * time.Second         // Reduced from 5s to 1s
+	multipathSleepTime          = 1 * time.Second         // Reduced from 5s to 1s
+	removeDeviceSleepTime       = 1000 * time.Millisecond // Reduced from 5s to 1s
 	deviceDeletionTimeout       = 5000 * time.Millisecond
 	deviceDeletionPoll          = 50 * time.Millisecond
 	maxBlockDevicesPerWWN       = 16
-	targetMountRecheckSleepTime = 3 * time.Second
-	multipathMutex              sync.Mutex
+	targetMountRecheckSleepTime = 1 * time.Second // Reduced from 3s to 1s
+	multipathMutex              sync.RWMutex      // Changed to RWMutex for better concurrency
 	deviceDeleteMutex           sync.Mutex
-	disconnectVolumeRetryTime   = 1 * time.Second
+	disconnectVolumeRetryTime   = 500 * time.Millisecond // Reduced from 1s to 500ms
 	nodePendingState            = pendingState{
 		pendingMutex: &sync.Mutex{},
 	}
@@ -225,7 +225,7 @@ func (s *service) NodeStageVolume(
 		s.initISCSIConnector(nodeCHRoot)
 		localPublishContextData.iscsiTargets = iscsiTargets
 	}
-	devicePath, err := s.connectDevice(ctx, localPublishContextData)
+	devicePath, err := s.connectDevice(ctx, localPublishContextData, req.VolumeId)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +277,7 @@ func (s *service) NodeStageVolume(
 			s.initISCSIConnector(nodeCHRoot)
 			remotePublishContextData.iscsiTargets = remIscsiTargets
 		}
-		remoteDevicePath, err := s.connectDevice(ctx, remotePublishContextData)
+		remoteDevicePath, err := s.connectDevice(ctx, remotePublishContextData, req.VolumeId)
 		if err != nil {
 			return nil, err
 		}
@@ -316,32 +316,93 @@ type NVMeTCPTargetInfo struct {
 	Target string
 }
 
-func (s *service) connectDevice(ctx context.Context, data publishContextData) (string, error) {
+func (s *service) connectDevice(ctx context.Context, data publishContextData, volumeID string) (string, error) {
+	startTime := time.Now()
 	logFields := getLogFields(ctx)
 	var err error
+
 	// The volumeLUNAddress is hex.
 	lun, err := strconv.ParseInt(data.volumeLUNAddress, 16, 0)
 	if err != nil {
 		log.WithFields(logFields).Errorf("failed to convert lun number to int: %s", err.Error())
+		s.perfMetrics.RecordConnectOperation(time.Since(startTime), false)
 		return "", err
 	}
-	var device gobrick.Device
-	if s.useFC {
-		if s.opts.IsVsphereEnabled {
-			device, err = s.connectRDMDevice(ctx, int(lun), data)
-		} else {
-			device, err = s.connectFCDevice(ctx, int(lun), data)
-		}
-	} else if s.useNVMeTCP {
-		device, err = s.connectNVMeTCPDevice(ctx, data)
-	} else {
-		device, err = s.connectISCSIDevice(ctx, int(lun), data)
+
+	// Use WWN as the key for per-volume locking
+	wwnKey := data.deviceWWN
+	if wwnKey == "" {
+		wwnKey = volumeID // fallback to volume ID if WWN not available
 	}
+
+	var device gobrick.Device
+
+	// For backward compatibility and testing, fall back to direct execution if processor is nil
+	if s.volumeProcessor == nil {
+		if s.useFC {
+			if s.opts.IsVsphereEnabled {
+				device, err = s.connectRDMDevice(ctx, int(lun), data)
+			} else {
+				device, err = s.connectFCDevice(ctx, int(lun), data)
+			}
+		} else if s.useNVMeTCP {
+			device, err = s.connectNVMeTCPDevice(ctx, data)
+		} else {
+			device, err = s.connectISCSIDevice(ctx, int(lun), data)
+		}
+
+		duration := time.Since(startTime)
+		if err != nil {
+			log.Errorf("Unable to find device after multiple discovery attempts: %s", err.Error())
+			if s.perfMetrics != nil {
+				s.perfMetrics.RecordConnectOperation(duration, false)
+			}
+			return "", status.Errorf(codes.Internal,
+				"Unable to find device after multiple discovery attempts: %s", err.Error())
+		}
+
+		if s.perfMetrics != nil {
+			s.perfMetrics.RecordConnectOperation(duration, true)
+		}
+		devicePath := path.Join("/dev/", device.Name)
+		return devicePath, nil
+	}
+
+	// Wrap the connection operation in the concurrent processor
+	connectOp := VolumeOperation{
+		WWN:     wwnKey,
+		Context: ctx,
+		Timeout: 60 * time.Second,
+		Operation: func() error {
+			if s.useFC {
+				if s.opts.IsVsphereEnabled {
+					device, err = s.connectRDMDevice(ctx, int(lun), data)
+				} else {
+					device, err = s.connectFCDevice(ctx, int(lun), data)
+				}
+			} else if s.useNVMeTCP {
+				device, err = s.connectNVMeTCPDevice(ctx, data)
+			} else {
+				device, err = s.connectISCSIDevice(ctx, int(lun), data)
+			}
+			return err
+		},
+	}
+
+	err = s.volumeProcessor.ExecuteOperation(connectOp)
+	duration := time.Since(startTime)
 
 	if err != nil {
 		log.Errorf("Unable to find device after multiple discovery attempts: %s", err.Error())
+		if s.perfMetrics != nil {
+			s.perfMetrics.RecordConnectOperation(duration, false)
+		}
 		return "", status.Errorf(codes.Internal,
 			"Unable to find device after multiple discovery attempts: %s", err.Error())
+	}
+
+	if s.perfMetrics != nil {
+		s.perfMetrics.RecordConnectOperation(duration, true)
 	}
 	devicePath := path.Join("/dev/", device.Name)
 	return devicePath, nil
@@ -355,8 +416,8 @@ func (s *service) connectISCSIDevice(ctx context.Context,
 	for _, t := range data.iscsiTargets {
 		targets = append(targets, gobrick.ISCSITargetInfo{Target: t.Target, Portal: t.Portal})
 	}
-	// separate context to prevent 15 seconds cancel from kubernetes
-	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*120)
+	// separate context to prevent 15 seconds cancel from kubernetes - reduced timeout for faster failures
+	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*60)
 	connectorCtx = setLogFields(connectorCtx, logFields)
 	defer cFunc()
 	// TBD connectorCtx = copyTraceObj(ctx, connectorCtx)
@@ -375,8 +436,8 @@ func (s *service) connectFCDevice(ctx context.Context,
 	for _, t := range data.fcTargets {
 		targets = append(targets, gobrick.FCTargetInfo{WWPN: t.WWPN})
 	}
-	// separate context to prevent 15 seconds cancel from kubernetes
-	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*120)
+	// separate context to prevent 15 seconds cancel from kubernetes - reduced timeout for faster failures
+	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*60)
 	connectorCtx = setLogFields(connectorCtx, logFields)
 	defer cFunc()
 	// TBD connectorCtx = copyTraceObj(ctx, connectorCtx)
@@ -395,8 +456,8 @@ func (s *service) connectRDMDevice(ctx context.Context,
 	for _, t := range data.fcTargets {
 		targets = append(targets, gobrick.FCTargetInfo{WWPN: t.WWPN})
 	}
-	// separate context to prevent 15 seconds cancel from kubernetes
-	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*120)
+	// separate context to prevent 15 seconds cancel from kubernetes - reduced timeout for faster failures
+	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*60)
 	connectorCtx = setLogFields(connectorCtx, logFields)
 	defer cFunc()
 	// TBD connectorCtx = copyTraceObj(ctx, connectorCtx)
@@ -417,8 +478,8 @@ func (s *service) connectNVMeTCPDevice(ctx context.Context, data publishContextD
 	}
 
 	log.Debugf("connectNVMeTCPDevice: connecting volume with targets %v", targets)
-	// separate context to prevent 15 seconds cancel from kubernetes
-	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*120)
+	// separate context to prevent 15 seconds cancel from kubernetes - reduced timeout for faster failures
+	connectorCtx, cFunc := context.WithTimeout(context.Background(), time.Second*60)
 	connectorCtx = setLogFields(connectorCtx, logFields)
 	defer cFunc()
 	wwn := data.deviceWWN
@@ -594,6 +655,39 @@ func (s *service) detachRDM(volID, volumeWWN string) error {
 // / disconnectVolume disconnects a volume from a node and will verify it is disconnected
 // by no more /dev/disk/by-id entry, retrying if necessary.
 func (s *service) disconnectVolume(reqID, symID, devID, volumeWWN string) error {
+	startTime := time.Now()
+
+	// For backward compatibility and testing, fall back to direct execution if processor is nil
+	if s.volumeProcessor == nil {
+		err := s.disconnectVolumeInternal(reqID, symID, devID, volumeWWN)
+		if s.perfMetrics != nil {
+			duration := time.Since(startTime)
+			s.perfMetrics.RecordDisconnectOperation(duration, err == nil)
+		}
+		return err
+	}
+
+	// Use the concurrent processor for disconnect operations
+	disconnectOp := VolumeOperation{
+		WWN:     volumeWWN,
+		Context: context.Background(),
+		Timeout: 180 * time.Second, // Longer timeout for disconnect to allow retries
+		Operation: func() error {
+			return s.disconnectVolumeInternal(reqID, symID, devID, volumeWWN)
+		},
+	}
+
+	err := s.volumeProcessor.ExecuteOperation(disconnectOp)
+	if s.perfMetrics != nil {
+		duration := time.Since(startTime)
+		s.perfMetrics.RecordDisconnectOperation(duration, err == nil)
+	}
+
+	return err
+}
+
+// disconnectVolumeInternal is the internal implementation that was previously in disconnectVolume
+func (s *service) disconnectVolumeInternal(reqID, symID, devID, volumeWWN string) error {
 	for i := 0; i < 3; i++ {
 		var deviceName, symlinkPath, devicePath string
 		symlinkPath, devicePath, _ = gofsutil.WWNToDevicePathX(context.Background(), volumeWWN)
@@ -616,8 +710,8 @@ func (s *service) disconnectVolume(reqID, symID, devID, volumeWWN string) error 
 		}
 		log.WithFields(f).Info("NodeUnstageVolume disconnectVolume")
 
-		// Disconnect the volume using device name
-		nodeUnstageCtx, cancel := context.WithTimeout(context.Background(), time.Second*120)
+		// Disconnect the volume using device name - reduced timeout for faster operations
+		nodeUnstageCtx, cancel := context.WithTimeout(context.Background(), time.Second*60)
 		nodeUnstageCtx = setLogFields(nodeUnstageCtx, f)
 		switch s.arrayTransportProtocolMap[symID] {
 		case Vsphere:
@@ -1554,8 +1648,11 @@ func (s *service) nodeStartup(ctx context.Context) error {
 	if s.nodeIsInitialized {
 		return nil
 	}
-	// Maximum number of pending requests before overload returned
-	nodePendingState.maxPending = 10
+	// Maximum number of pending requests before overload returned - increased for high volume environments
+	nodePendingState.maxPending = 50
+
+	// Start performance metrics logging
+	go s.perfMetrics.LogMetricsPeriodically(ctx, 5*time.Minute)
 
 	// Copy the multipath.conf file from /noderoot/etc/multipath.conf (EnvNodeChroot)to /etc/multipath.conf if present
 	// iscsiChroot, _ := csictx.LookupEnv(context.Background(), EnvNodeChroot)
